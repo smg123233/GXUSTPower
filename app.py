@@ -13,6 +13,7 @@ import threading
 import time
 from logging.handlers import RotatingFileHandler
 
+import autostart
 import store
 from power_client import PowerClient, PowerError, Room
 from stats import summarize, usage_between
@@ -202,10 +203,10 @@ class Poller:
 
     @staticmethod
     def _seconds_to_meter(now: float) -> int:
-        """电表在每小时前 10 分钟上传，安排在 :02 和 :07 各查一次。"""
+        """电表在每小时前 10 分钟上传，安排在 :00、:05、:10 各查一次。"""
         local = dt.datetime.fromtimestamp(now)
         for hour_add in range(0, 3):
-            for minute in (2, 7):
+            for minute in (0, 5, 10):
                 candidate = (local + dt.timedelta(hours=hour_add)).replace(
                     minute=minute, second=0, microsecond=0)
                 remaining = candidate.timestamp() - now
@@ -332,6 +333,8 @@ def uninstall_data_prompt() -> int:
     """卸载时询问是否保留用户数据（由 MSI 自定义动作调用）。"""
     import tkinter as tk
 
+    autostart.set_enabled(False)
+
     keep = {"value": True}
     root = tk.Tk()
     root.title("GXUST电费助手 卸载")
@@ -384,6 +387,14 @@ def uninstall_data_prompt() -> int:
 
 def main() -> int:
     args = sys.argv[1:]
+    if "--uninstall-cleanup" in args:
+        autostart.set_enabled(False)
+        return 0
+    if "--ensure-autostart" in args:
+        cfg = store.load_config()
+        if cfg.get("autostart"):
+            autostart.set_enabled(True)
+        return 0
     if "--uninstall-data-prompt" in args:
         return uninstall_data_prompt()
     background = "--background" in args
@@ -393,6 +404,8 @@ def main() -> int:
     if mutex is None:
         return 0
     cfg = store.load_config()
+    if cfg.get("autostart") and not autostart.is_enabled():
+        autostart.set_enabled(True)
     try:
         store.prune_history(int(cfg.get("history_keep_days", 1095)))
     except OSError:

@@ -3,8 +3,12 @@ from __future__ import annotations
 
 import datetime as dt
 import ctypes
+import json
 import os
 import queue
+import re
+import tempfile
+import urllib.request
 import subprocess
 import sys
 import threading
@@ -18,24 +22,86 @@ from tkinter import messagebox, ttk
 import logging
 
 import autostart
-import notify
 import stats
 import store
 from power_client import (CARD_APP_ID, ELEC_APP_ID, PowerClient, PowerError, Room,
                           decorate_campuses, sort_nodes)
 from tray import Tray
 
-BG = "#0f1524"
-CARD = "#18223a"
-CARD2 = "#1d2a47"
-TEXT = "#eef3ff"
-MUTED = "#8fa0c4"
-ACCENT = "#4da3ff"
-GOOD = "#3ddc97"
-WARN = "#ffb020"
-BAD = "#ff5c6c"
+LIGHT = {
+    "BG": "#F3F4F6",
+    "CARD": "#FFFFFF",
+    "CARD2": "#E5E7EB",
+    "TEXT": "#111827",
+    "MUTED": "#6B7280",
+    "HINT": "#6B7280",
+    "ACCENT": "#2563EB",
+    "ON_ACCENT": "#FFFFFF",
+    "GOOD": "#16A34A",
+    "WARN": "#B45309",
+    "BAD": "#DC2626",
+    "GRID": "#E5E7EB",
+    "AXIS": "#D1D5DB",
+    "FILL": "#DBEAFE",
+    "EMPTY_BAR": "#E5E7EB",
+}
+DARK = {
+    "BG": "#1F1F23",
+    "CARD": "#2A2A30",
+    "CARD2": "#3A3A42",
+    "TEXT": "#F4F4F5",
+    "MUTED": "#A1A1AA",
+    "HINT": "#8A8A93",
+    "ACCENT": "#60A5FA",
+    "ON_ACCENT": "#0B1220",
+    "GOOD": "#4ADE80",
+    "WARN": "#FBBF24",
+    "BAD": "#F87171",
+    "GRID": "#33333A",
+    "AXIS": "#4A4A55",
+    "FILL": "#24334D",
+    "EMPTY_BAR": "#33333A",
+}
+
+
+def _system_is_light() -> bool:
+    if sys.platform != "win32":
+        return True
+    try:
+        import winreg
+        with winreg.OpenKey(
+                winreg.HKEY_CURRENT_USER,
+                r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize") as key:
+            return bool(winreg.QueryValueEx(key, "AppsUseLightTheme")[0])
+    except Exception:
+        return True
+
+
+def resolve_palette(pref: str) -> tuple[dict, str, str]:
+    if pref not in ("system", "light", "dark"):
+        pref = "system"
+    if pref == "system":
+        resolved = "light" if _system_is_light() else "dark"
+    else:
+        resolved = pref
+    return (LIGHT if resolved == "light" else DARK), pref, resolved
+
+
+def _active_palette() -> tuple[dict, str, str]:
+    try:
+        cfg = store.load_config()
+    except Exception:
+        cfg = {}
+    return resolve_palette(cfg.get("theme", "system"))
+
+
+_PALETTE, THEME_MODE, ACTIVE_THEME = _active_palette()
+globals().update(_PALETTE)
 FONT = "Microsoft YaHei UI"
 PORTAL_URL = "https://wsjgg02.gxust.edu.cn/Mobile/index.html#/index"
+APP_VERSION = "1.1.0"
+GITEE_REPO = "smg123233/GXUSTPower"
+GITEE_RELEASES_API = f"https://gitee.com/api/v5/repos/{GITEE_REPO}/releases?per_page=20"
 DISCLAIMER = "充值金额从校园卡余额扣除，请预留足够余额；本软件不代管资金，结果以学校系统为准。"
 
 
@@ -57,6 +123,34 @@ def open_external(url: str) -> bool:
         return bool(webbrowser.open(url))
     except Exception:
         return False
+
+
+def apply_titlebar(root: tk.Tk) -> None:
+    """让 Windows 标题栏跟随应用主题；不支持的版本忽略。"""
+    if sys.platform != "win32":
+        return
+    try:
+        root.update_idletasks()
+        user32 = ctypes.windll.user32
+        hwnd = user32.GetParent(root.winfo_id()) or root.winfo_id()
+        dwm = ctypes.windll.dwmapi
+        dark = 1 if ACTIVE_THEME == "dark" else 0
+        for attribute in (20, 19):
+            value = ctypes.c_int(dark)
+            if dwm.DwmSetWindowAttribute(hwnd, attribute, ctypes.byref(value),
+                                         ctypes.sizeof(value)) == 0:
+                break
+        def colorref(color: str) -> int:
+            color = color.lstrip("#")
+            r, g, b = int(color[0:2], 16), int(color[2:4], 16), int(color[4:6], 16)
+            return r | (g << 8) | (b << 16)
+        caption = ctypes.c_int(colorref(BG))
+        text = ctypes.c_int(colorref(TEXT))
+        dwm.DwmSetWindowAttribute(hwnd, 35, ctypes.byref(caption), ctypes.sizeof(caption))
+        dwm.DwmSetWindowAttribute(hwnd, 36, ctypes.byref(text), ctypes.sizeof(text))
+        user32.SetWindowPos(hwnd, 0, 0, 0, 0, 0, 0x0027)
+    except Exception:
+        pass
 
 
 def disable_ime(widget) -> None:
@@ -99,13 +193,23 @@ class App:
         self._recharge_busy = False
         self._closing = False
         self._card_loaded_at = 0.0
+        self._current_tab = 0
+        self._theme_pref = "system"
+        self._update_check_started = False
+        self._toast = None
 
         cfg = poller.config()
+        self._theme_pref = cfg.get("theme", "system")
         self._tray = Tray(resource_path("assets/app.png"),
                           on_show=lambda: self._tray_queue.put("show"),
                           on_refresh=lambda: self._tray_queue.put("refresh"),
                           on_exit=lambda: self._tray_queue.put("exit"))
         self._build()
+        apply_titlebar(self.root)
+        self.root.after(150, lambda: apply_titlebar(self.root))
+        self.root.after(15000, self._watch_system_theme)
+        if cfg.get("check_updates", True) and not background:
+            self.root.after(4000, self._check_updates_async)
         if background:
             self.root.withdraw()
         self.root.after(50, self._tick)
@@ -155,13 +259,10 @@ class App:
         top = tk.Frame(root, bg=BG)
         top.pack(fill="x", padx=20, pady=(14, 4))
         self.room_label = tk.Label(top, text="—", bg=BG, fg=MUTED, font=_font(11),
-                                   anchor="w", justify="left", wraplength=380)
-        self.room_label.pack(side="left", fill="x", expand=True)
-        tk.Button(top, text="隐藏到后台", command=self._hide_to_tray, bg=BG, fg=ACCENT,
-                  activebackground=BG, relief="flat", bd=0, font=_font(9),
-                  cursor="hand2").pack(side="right", padx=(8, 0))
-        self.dot = tk.Label(top, text="●", bg=BG, fg=MUTED, font=_font(13))
-        self.dot.pack(side="right")
+                                   anchor="w", justify="left", wraplength=500)
+        self.room_label.pack(side="left")
+        self.dot = tk.Label(top, text="●", bg=BG, fg=MUTED, font=_font(11))
+        self.dot.pack(side="left", padx=(6, 0))
 
         self.tabbar = tk.Frame(root, bg=BG)
         self.tabbar.pack(fill="x", padx=14, pady=(2, 0))
@@ -182,7 +283,7 @@ class App:
 
         footer = tk.Frame(root, bg=BG)
         footer.pack(fill="x", padx=20, pady=(0, 10))
-        self.footer_label = tk.Label(footer, text="", bg=BG, fg="#5d6f95",
+        self.footer_label = tk.Label(footer, text="", bg=BG, fg=HINT,
                                      font=_font(9), anchor="w")
         self.footer_label.pack(side="left")
         tk.Button(footer, text="打开学校门户", command=lambda: open_external(PORTAL_URL),
@@ -226,7 +327,7 @@ class App:
             tk.Label(box, text=title, bg=CARD2, fg=MUTED, font=_font(8)).pack(pady=(0, 6))
             self.stat_values[key] = value
         self.estimate_note = tk.Label(inner, text="预计可用按近 7 天数据估算，仅供参考",
-                                      bg=CARD, fg="#5d6f95", font=_font(8), anchor="w")
+                                      bg=CARD, fg=HINT, font=_font(8), anchor="w")
         self.estimate_note.pack(fill="x", pady=(8, 0))
 
         self.banner = tk.Label(inner, text="", bg=CARD, fg=BAD, font=_font(10),
@@ -236,7 +337,7 @@ class App:
         actions = tk.Frame(tab, bg=BG)
         actions.pack(fill="x", padx=2, pady=(6, 4))
         tk.Button(actions, text="立即刷新", command=self._manual_refresh,
-                  bg=ACCENT, fg="#0b1220", activebackground=ACCENT, relief="flat",
+                  bg=ACCENT, fg=ON_ACCENT, activebackground=ACCENT, relief="flat",
                   bd=0, font=_font(11, True), padx=14, pady=9).pack(side="left", fill="x", expand=True)
         for text, cmd in (("选择房间", self.open_room_picker),
                           ("设置", self.open_settings)):
@@ -245,21 +346,66 @@ class App:
                       padx=10, pady=9).pack(side="left", padx=(6, 0))
 
         self._overview_tip = tk.Label(
-            tab, text="电表在每小时前 10 分钟上传，软件在 :02、:07 自动查询（可在设置改为固定间隔）。",
-            bg=BG, fg="#5d6f95", font=_font(9), anchor="w")
+            tab, text="电表数据通常在每小时前 10 分钟更新；软件默认在 :00、:05、:10 查询，可在设置中调整。",
+            bg=BG, fg=HINT, font=_font(9), anchor="w")
         self._overview_tip.pack(fill="x", padx=4)
 
         info = tk.Frame(tab, bg=CARD)
         info.pack(fill="x", padx=2, pady=(8, 4))
-        tk.Label(info, text="使用说明", bg=CARD, fg=MUTED,
+        tk.Label(info, text="说明", bg=CARD, fg=MUTED,
                  font=_font(9, True), anchor="w").pack(fill="x", padx=14, pady=(8, 2))
         self._overview_info = tk.Label(
             info,
-            text="预计可用：累计满 7 天后按近 7 天用电习惯估算，仅供参考。\n"
-                 "充值：实验功能，不一定成功；金额从校园卡余额扣除。\n"
-                 "数据：保存在软件所在文件夹，卸载时可选择保留或删除。",
-            bg=CARD, fg="#8fa0c4", font=_font(8), justify="left", anchor="w")
+            text="预计可用：累计满 7 天后，按近 7 天日均用量估算，结果仅供参考。\n"
+                 "充值：实验功能，可能失败；金额从校园卡余额扣除，结果以学校系统为准。",
+            bg=CARD, fg=MUTED, font=_font(8), justify="left", anchor="w")
         self._overview_info.pack(fill="x", padx=14, pady=(0, 8))
+
+        trend = tk.Frame(tab, bg=CARD)
+        trend.pack(fill="both", expand=True, padx=2, pady=(8, 4))
+        head = tk.Frame(trend, bg=CARD)
+        head.pack(fill="x", padx=14, pady=(8, 0))
+        tk.Label(head, text="近 7 天用量", bg=CARD, fg=MUTED,
+                 font=_font(9, True)).pack(side="left")
+        self.overview_trend_summary = tk.Label(head, text="—", bg=CARD, fg=HINT,
+                                               font=_font(8))
+        self.overview_trend_summary.pack(side="right")
+        self.overview_chart = tk.Canvas(trend, bg=CARD, highlightthickness=0,
+                                        height=132)
+        self.overview_chart.pack(fill="both", expand=True, padx=10, pady=(2, 8))
+
+    def _draw_overview_trend(self, history: list[dict], now: float) -> None:
+        canvas = getattr(self, "overview_chart", None)
+        if canvas is None:
+            return
+        canvas.delete("all")
+        series = stats.daily_series(history or [], now, days=7)
+        width = canvas.winfo_width() or canvas.winfo_reqwidth() or 520
+        height = canvas.winfo_height() or 132
+        pad_left, pad_right, pad_top, pad_bottom = 34, 8, 8, 22
+        total = sum(float(point["value"]) for point in series)
+        self.overview_trend_summary.configure(text=f"合计 {total:.2f} 度" if series else "暂无数据")
+        if not series:
+            canvas.create_text(width / 2, height / 2, text="暂无可统计的用电数据",
+                               fill=MUTED, font=_font(9))
+            return
+        max_value = max(float(point["value"]) for point in series) or 1.0
+        plot_w = max(10, width - pad_left - pad_right)
+        plot_h = max(10, height - pad_top - pad_bottom)
+        slot = plot_w / len(series)
+        bar_w = max(6, slot * 0.55)
+        for index, point in enumerate(series):
+            value = float(point["value"])
+            x0 = pad_left + slot * index + (slot - bar_w) / 2
+            bar_h = plot_h * value / max_value
+            y0 = height - pad_bottom - bar_h
+            canvas.create_rectangle(x0, y0, x0 + bar_w, height - pad_bottom,
+                                    fill=ACCENT if value > 0 else EMPTY_BAR, outline="")
+            canvas.create_text(pad_left + slot * index + slot / 2,
+                               height - pad_bottom + 7, text=point["label"],
+                               fill=MUTED, font=_font(7))
+        canvas.create_text(pad_left - 4, pad_top + 4, text=f"{max_value:.1f}",
+                           anchor="ne", fill=MUTED, font=_font(7))
 
     # -- 用量 -----------------------------------------------------------
     def _build_usage(self) -> None:
@@ -309,7 +455,7 @@ class App:
         self.card_sub = tk.Label(inner, text="", bg=CARD, fg=MUTED, font=_font(9), anchor="w")
         self.card_sub.pack(fill="x")
 
-        tk.Label(tab, text="⚠ 实验功能，不一定成功！", bg=BG, fg=BAD,
+        tk.Label(tab, text="⚠ 实验功能，可能失败！", bg=BG, fg=BAD,
                  font=_font(10, True), anchor="w").pack(fill="x", padx=4, pady=(2, 0))
         warn = tk.Label(tab, text="⚠ " + DISCLAIMER, bg=BG, fg=WARN, font=_font(9),
                         anchor="w", justify="left", wraplength=620)
@@ -324,7 +470,7 @@ class App:
                   bg=CARD2, fg=TEXT, activebackground=CARD2, relief="flat", bd=0,
                   font=_font(9), padx=10, pady=4).pack(side="left", padx=(6, 0))
         tk.Label(wx_row, text="链接 5 分钟内有效", bg=BG,
-                 fg="#5d6f95", font=_font(8)).pack(side="left", padx=(8, 0))
+                 fg=HINT, font=_font(8)).pack(side="left", padx=(8, 0))
 
         amount_row = tk.Frame(tab, bg=BG)
         amount_row.pack(fill="x", padx=2, pady=2)
@@ -339,7 +485,7 @@ class App:
                       bg=CARD2, fg=TEXT, activebackground=CARD2, relief="flat", bd=0,
                       padx=8, pady=3, font=_font(9)).pack(side="left", padx=2)
         self.recharge_btn = tk.Button(amount_row, text="提交充值", command=self._submit_recharge,
-                                      bg=ACCENT, fg="#0b1220", activebackground=ACCENT,
+                                      bg=ACCENT, fg=ON_ACCENT, activebackground=ACCENT,
                                       relief="flat", bd=0, font=_font(10, True),
                                       padx=12, pady=5)
         self.recharge_btn.pack(side="right")
@@ -382,6 +528,7 @@ class App:
     def _select_tab(self, index: int) -> None:
         if not 0 <= index < len(getattr(self, "pages", [])):
             return
+        self._current_tab = index
         for i, page in enumerate(self.pages):
             if i == index:
                 page.pack(fill="both", expand=True)
@@ -389,7 +536,7 @@ class App:
                 page.pack_forget()
         for i, button in self.tab_buttons.items():
             button.configure(bg=ACCENT if i == index else CARD2,
-                             fg="#0b1220" if i == index else TEXT)
+                             fg=ON_ACCENT if i == index else TEXT)
         if index == 2 and (not self._card_info or time.time() - self._card_loaded_at > 300):
             self._load_recharge_data()
 
@@ -449,9 +596,11 @@ class App:
             self.estimate_note.configure(
                 text="* 预计可用：按近 7 天用电习惯估算，仅供参考（每间宿舍用电情况不同）")
         else:
-            self.stat_values["daysLeft"].configure(text="样本不足", fg=MUTED)
+            self.stat_values["daysLeft"].configure(text="数据不足", fg=MUTED)
             reason = stats_data.get("reason") or "需要累计至少 7 天数据"
             self.estimate_note.configure(text=f"* 预计可用：{reason}，仅供参考")
+
+        self._draw_overview_trend(state.get("history") or [], now)
 
         if state["error"]:
             self.status_text.configure(text=state["error"],
@@ -461,16 +610,16 @@ class App:
             self.status_text.configure(text="正在刷新…", fg=MUTED)
             self.dot.configure(fg=MUTED)
         elif state["ok"]:
-            self.status_text.configure(text="数据正常", fg=GOOD)
+            self.status_text.configure(text="数据已更新", fg=GOOD)
             self.dot.configure(fg=GOOD)
         else:
-            self.status_text.configure(text="等待首次查询…", fg=MUTED)
+            self.status_text.configure(text="等待首次数据…", fg=MUTED)
 
         self.banner.configure(text="")
         if state["low"]:
-            self.banner.configure(text=f"⚠ 电量低于 {state['threshold']:.0f} {unit}，记得及时充值")
+            self.banner.configure(text=f"电量低于 {state['threshold']:.0f} {unit}，请及时充值")
         elif state["stale"]:
-            self.banner.configure(text="当前显示的是上一次成功数据，可能已经过期")
+            self.banner.configure(text="当前显示的是上次成功获取的数据，可能已过期")
 
         footer = state.get("accountName") or ""
         self.footer_label.configure(text=footer)
@@ -502,10 +651,270 @@ class App:
             lines.append(f"昨日用电 {st['yesterday']:.2f} {unit}")
         if st.get("reliable") and st.get("daysLeft") is not None:
             lines.append(f"预计可用 {st['daysLeft']:.1f} 天（仅供参考）")
-        def send():
-            ok = notify.show_toast("GXUST电费助手", lines)
-            logging.info("开机通知已发送：%s %s", ok, lines)
-        threading.Thread(target=send, daemon=True).start()
+        self._show_toast("GXUST电费助手", lines, duration=9000)
+
+    def _show_toast(self, title: str, lines: list[str], action=None,
+                    duration: int = 9000) -> None:
+        try:
+            if self._toast is not None and self._toast.winfo_exists():
+                self._toast.destroy()
+        except Exception:
+            pass
+        toast = tk.Toplevel(self.root)
+        toast.overrideredirect(True)
+        toast.configure(bg=CARD)
+        toast.attributes("-topmost", True)
+        width = 380
+        body = tk.Frame(toast, bg=CARD, highlightbackground=CARD2,
+                        highlightthickness=1)
+        body.pack(fill="both", expand=True)
+        title_label = tk.Label(body, text=title, bg=CARD, fg=TEXT,
+                               font=_font(10, True), anchor="w", justify="left")
+        title_label.pack(fill="x", padx=(16, 12), pady=(12, 2))
+        message = tk.Label(body, text="\n".join(lines), bg=CARD, fg=MUTED,
+                           font=_font(9), anchor="w", justify="left",
+                           wraplength=width - 32)
+        message.pack(fill="x", padx=16, pady=(0, 12))
+        toast.update_idletasks()
+        height = max(90, body.winfo_reqheight())
+        screen_w = toast.winfo_screenwidth()
+        screen_h = toast.winfo_screenheight()
+        toast.geometry(f"{width}x{height}+{screen_w - width - 24}+{screen_h - height - 72}")
+        self._toast = toast
+
+        def activate(_event=None):
+            try:
+                toast.destroy()
+            except Exception:
+                pass
+            self._show_window()
+            if callable(action):
+                try:
+                    action()
+                except Exception:
+                    logging.exception("通知点击操作失败")
+
+        def bind_all(widget):
+            widget.bind("<Button-1>", activate, add="+")
+            for child in widget.winfo_children():
+                bind_all(child)
+
+        bind_all(body)
+        toast.after(duration, lambda: toast.destroy()
+                    if toast.winfo_exists() else None)
+
+    def _version_tuple(self, text: str) -> tuple:
+        parts = [int(x) for x in re.findall(r"\d+", str(text))[:3]]
+        return tuple(parts + [0] * (3 - len(parts)))
+
+    def _check_updates_async(self) -> None:
+        if self._update_check_started or self.background:
+            return
+        self._update_check_started = True
+        threading.Thread(target=self._check_updates_worker, daemon=True).start()
+
+    def _fetch_release_list(self, url: str, source: str) -> list[dict]:
+        request = urllib.request.Request(
+            url, headers={"User-Agent": f"GXUSTPower/{APP_VERSION}",
+                          "Accept": "application/json"})
+        with urllib.request.urlopen(request, timeout=12) as response:
+            data = json.loads(response.read().decode("utf-8"))
+        if not isinstance(data, list):
+            return []
+        releases = []
+        for item in data:
+            if not isinstance(item, dict) or item.get("draft"):
+                continue
+            tag = str(item.get("tag_name") or item.get("tag") or "").lstrip("vV")
+            if not tag:
+                continue
+            releases.append({
+                "source": source,
+                "tag": tag,
+                "body": str(item.get("body") or ""),
+                "prerelease": bool(item.get("prerelease")),
+                "assets": item.get("assets") or [],
+            })
+        return releases
+
+    def _latest_release(self) -> dict | None:
+        try:
+            releases = self._fetch_release_list(GITEE_RELEASES_API, "Gitee")
+        except Exception:
+            logging.info("Gitee 更新源不可用", exc_info=True)
+            return None
+        if not releases:
+            return None
+        current = self._version_tuple(APP_VERSION)
+        newer = [item for item in releases
+                 if self._version_tuple(item["tag"]) > current]
+        if not newer:
+            return None
+        return max(newer, key=lambda item: self._version_tuple(item["tag"]))
+
+    def _pick_update_asset(self, release: dict) -> dict | None:
+        assets = [item for item in release.get("assets") or [] if item.get("name")]
+        for suffix in ("-setup.exe", ".msi", "-portable.exe", ".exe"):
+            for item in assets:
+                if str(item.get("name") or "").lower().endswith(suffix):
+                    return item
+        return None
+
+    def _check_updates_worker(self) -> None:
+        try:
+            release = self._latest_release()
+            if not release:
+                return
+            asset = self._pick_update_asset(release)
+            if not asset:
+                return
+            url = str(asset.get("browser_download_url") or "")
+            if not url.startswith("https://gitee.com/"):
+                return
+            self._post(self._show_update_dialog, release, asset)
+        except Exception:
+            logging.info("检查更新失败", exc_info=True)
+
+    def _show_update_dialog(self, release: dict, asset: dict) -> None:
+        if self._closing or self.background:
+            return
+        if getattr(self, "_update_dialog", None) is not None:
+            try:
+                if self._update_dialog.winfo_exists():
+                    return
+            except Exception:
+                pass
+        latest = release["tag"]
+        source = release["source"]
+        notes = re.sub(r"[`*_#>]", "", release.get("body") or "").strip()
+        notes = notes[:600] + ("…" if len(notes) > 600 else "")
+        dialog = tk.Toplevel(self.root)
+        self._update_dialog = dialog
+        self._update_cancelled = False
+        dialog.title(f"发现新版本 {latest}")
+        dialog.configure(bg=BG)
+        dialog.geometry("520x430")
+        dialog.resizable(False, False)
+        dialog.transient(self.root)
+        dialog.attributes("-topmost", True)
+        dialog.lift()
+        dialog.focus_force()
+        tk.Label(dialog, text=f"GXUST电费助手 {latest}", bg=BG, fg=TEXT,
+                 font=_font(14, True)).pack(anchor="w", padx=22, pady=(18, 2))
+        tk.Label(dialog, text=f"当前版本 {APP_VERSION}    ·    更新源 {source}",
+                 bg=BG, fg=MUTED, font=_font(9)).pack(anchor="w", padx=22)
+        text = tk.Text(dialog, height=7, wrap="word", bg=CARD, fg=TEXT,
+                       relief="flat", bd=0, font=_font(9), padx=8, pady=6)
+        text.insert("1.0", notes or "本次更新包含问题修复与体验改进。")
+        text.configure(state="disabled")
+        text.pack(fill="x", padx=22, pady=(10, 8))
+        progress = ttk.Progressbar(dialog, maximum=100, mode="determinate")
+        progress.pack(fill="x", padx=22, pady=(0, 4))
+        status = tk.Label(dialog, text="准备下载安装包…", bg=BG, fg=MUTED,
+                          font=_font(9), anchor="w")
+        status.pack(fill="x", padx=22)
+        buttons = tk.Frame(dialog, bg=BG)
+        buttons.pack(fill="x", padx=22, pady=14)
+        install = tk.Button(buttons, text="安装", state="disabled", bg=ACCENT,
+                            fg=ON_ACCENT, relief="flat", font=_font(10, True),
+                            padx=18, pady=6)
+        install.pack(side="right")
+        cancel = tk.Button(buttons, text="稍后", command=lambda: self._close_update_dialog(dialog),
+                           bg=CARD2, fg=TEXT, relief="flat", font=_font(10),
+                           padx=18, pady=6)
+        cancel.pack(side="right", padx=(0, 8))
+
+        def close():
+            self._update_cancelled = True
+            dialog.destroy()
+
+        def progress_cb(percent: int) -> None:
+            if not dialog.winfo_exists() or self._update_cancelled:
+                return
+            if percent < 0:
+                progress.configure(mode="indeterminate")
+                progress.start(12)
+                status.configure(text="正在下载安装包…")
+                return
+            progress.stop()
+            progress.configure(mode="determinate")
+            progress["value"] = max(0, min(100, percent))
+            status.configure(text=f"正在下载安装包… {max(0, min(100, percent))}%")
+
+        def done(path: Path) -> None:
+            if not dialog.winfo_exists() or self._update_cancelled:
+                return
+            progress.stop()
+            progress.configure(mode="determinate")
+            progress["value"] = 100
+            status.configure(text="下载完成，点击「安装」启动安装程序。")
+            install.configure(state="normal",
+                              command=lambda: (open_external(str(path)),
+                                               self._close_update_dialog(dialog)))
+
+        def failed(message: str) -> None:
+            if not dialog.winfo_exists() or self._update_cancelled:
+                return
+            status.configure(text=f"下载失败：{message}", fg=BAD)
+
+        def worker():
+            try:
+                name = Path(str(asset.get("name") or "GXUSTPower-Setup.exe")).name
+                folder = Path(tempfile.gettempdir()) / "GXUSTPowerUpdate"
+                folder.mkdir(parents=True, exist_ok=True)
+                target = folder / name
+                request = urllib.request.Request(
+                    str(asset.get("browser_download_url")),
+                    headers={"User-Agent": f"GXUSTPower/{APP_VERSION}"})
+                with urllib.request.urlopen(request, timeout=30) as response:
+                    total = int(response.headers.get("Content-Length") or 0)
+                    if not total:
+                        total = int(asset.get("size") or 0)
+                    done_bytes = 0
+                    if not total:
+                        self._post(progress_cb, -1)
+                    with open(target, "wb") as handle:
+                        while True:
+                            if self._update_cancelled:
+                                return
+                            chunk = response.read(65536)
+                            if not chunk:
+                                break
+                            handle.write(chunk)
+                            done_bytes += len(chunk)
+                            if total:
+                                self._post(progress_cb, int(done_bytes * 100 / total))
+                if target.stat().st_size < 1024:
+                    raise RuntimeError("安装包大小异常")
+                self._post(done, target)
+            except Exception as exc:
+                self._post(failed, str(exc))
+
+        install_state = {"path": None}
+        dialog.protocol("WM_DELETE_WINDOW", close)
+        cancel.configure(command=close)
+        def start_download():
+            progress_cb(0)
+            threading.Thread(target=worker, daemon=True).start()
+        self.root.after(250, start_download)
+
+    def _close_update_dialog(self, dialog) -> None:
+        self._update_cancelled = True
+        try:
+            dialog.destroy()
+        except Exception:
+            pass
+        self._update_dialog = None
+
+    def _watch_system_theme(self) -> None:
+        try:
+            if self._theme_pref == "system":
+                _, _, resolved = resolve_palette("system")
+                if resolved != ACTIVE_THEME:
+                    self.apply_theme("system")
+        except Exception:
+            pass
+        self.root.after(15000, self._watch_system_theme)
 
     def _handle_low_alert(self, state: dict) -> None:
         low = bool(state["low"])
@@ -612,7 +1021,7 @@ class App:
                            fill=ACCENT, font=_font(24, True))
         canvas.create_text(width / 2, height / 2 + 84,
                            text="数据越久越完整，仅统计当前年份",
-                           fill="#5d6f95", font=_font(9))
+                           fill=HINT, font=_font(9))
 
     @staticmethod
     def _usage_summary_series(series: list[dict], label: str) -> str:
@@ -623,7 +1032,7 @@ class App:
                    height: int, labels_every: int, rotate_labels: bool = False) -> None:
         values = [point["value"] for point in series]
         if not values or max(values) <= 0:
-            canvas.create_text(width / 2, height / 2, text="还没有足够的用电数据",
+            canvas.create_text(width / 2, height / 2, text="暂无可统计的用电数据",
                                fill=MUTED, font=_font(9))
             return
         pad_left, pad_right, pad_top = 40, 10, 24
@@ -634,7 +1043,7 @@ class App:
         slot = plot_w / len(values)
         bar_w = max(2, slot * 0.62)
         canvas.create_line(pad_left, height - pad_bottom, width - pad_right,
-                           height - pad_bottom, fill="#2a3a5f")
+                           height - pad_bottom, fill=AXIS)
         canvas.create_text(pad_left - 6, pad_top + 2, text=f"{peak:.1f}", anchor="e",
                            fill=MUTED, font=_font(8))
         canvas.create_text(pad_left - 6, height - pad_bottom - 2, text="0", anchor="e",
@@ -644,7 +1053,7 @@ class App:
             bar_h = plot_h * value / peak if peak else 0
             x0 = pad_left + slot * index + (slot - bar_w) / 2
             y0 = height - pad_bottom - bar_h
-            color = ACCENT if value > 0 else "#24314f"
+            color = ACCENT if value > 0 else EMPTY_BAR
             canvas.create_rectangle(x0, y0, x0 + bar_w, height - pad_bottom,
                                     fill=color, outline="")
             if len(series) <= 12 and value > 0:
@@ -665,7 +1074,7 @@ class App:
         points = [point for point in history if point["ts"] >= now - 7 * 86400]
         if len(points) < 2:
             canvas.create_text(width / 2, height / 2,
-                               text="样本不足，多刷新几次后就有余额曲线了",
+                               text="数据不足，暂时无法绘制余额曲线",
                                fill=MUTED, font=_font(9))
             self.usage_summary.configure(text="余额曲线：最近 7 天")
             return
@@ -693,8 +1102,8 @@ class App:
         for step in range(5):
             ratio = step / 4
             y = pad_top + ratio * (baseline - pad_top)
-            canvas.create_line(pad_left, y, width - pad_right, y, fill="#223252")
-        canvas.create_line(pad_left, baseline, width - pad_right, baseline, fill="#2a3a5f")
+            canvas.create_line(pad_left, y, width - pad_right, y, fill=GRID)
+        canvas.create_line(pad_left, baseline, width - pad_right, baseline, fill=AXIS)
         canvas.create_text(pad_left - 6, sy(data_max) + 4, text=f"{data_max:.2f}", anchor="e",
                            fill=MUTED, font=_font(8))
         if data_max - data_min >= 0.05:
@@ -705,7 +1114,7 @@ class App:
             coords.extend((sx(point["ts"]), sy(point["balance"])))
         canvas.create_polygon(*coords, sx(points[-1]["ts"]), baseline,
                               sx(points[0]["ts"]), baseline,
-                              fill="#16294a", outline="")
+                              fill=FILL, outline="")
         canvas.create_line(*coords, fill=ACCENT, width=2)
         every = max(1, len(points) // 18)
         for index, point in enumerate(points):
@@ -790,7 +1199,7 @@ class App:
                 self._quit()
 
         tk.Button(buttons, text="最小化到后台", command=lambda: choose("tray"),
-                  bg=ACCENT, fg="#0b1220", relief="flat", font=_font(10, True),
+                  bg=ACCENT, fg=ON_ACCENT, relief="flat", font=_font(10, True),
                   padx=14, pady=8).pack(side="left")
         tk.Button(buttons, text="直接退出", command=lambda: choose("exit"),
                   bg=CARD2, fg=TEXT, relief="flat", font=_font(10), padx=14,
@@ -903,7 +1312,7 @@ class App:
         else:
             tk.Label(dialog, text="用微信「扫一扫」打开学校充值页面", bg=BG, fg=TEXT,
                      font=_font(11, True)).pack(pady=(14, 2))
-            tk.Label(dialog, text="实验功能，不一定成功；链接含一次性登录票据，请尽快扫码。",
+            tk.Label(dialog, text="实验功能，可能失败；链接含一次性登录票据，请尽快扫码。",
                      bg=BG, fg=WARN, font=_font(8)).pack()
         try:
             import qrcode
@@ -927,7 +1336,7 @@ class App:
         row = tk.Frame(dialog, bg=BG)
         row.pack(pady=10)
         tk.Button(row, text="复制链接", command=lambda: (dialog.clipboard_clear(),
-                  dialog.clipboard_append(link)), bg=ACCENT, fg="#0b1220",
+                  dialog.clipboard_append(link)), bg=ACCENT, fg=ON_ACCENT,
                   relief="flat", font=_font(9), padx=12, pady=5).pack(side="left")
         tk.Button(row, text="重新生成",
                   command=lambda: (dialog.destroy(),
@@ -943,7 +1352,7 @@ class App:
         else:
             footer = "扫码后进入掌上电控首页，点「充值」即可；\n充值金额从校园卡余额扣除，请自行预留余额。"
         tk.Label(dialog, text=footer,
-                 bg=BG, fg="#5d6f95", font=_font(8)).pack(pady=(4, 0))
+                 bg=BG, fg=HINT, font=_font(8)).pack(pady=(4, 0))
 
     def _submit_recharge(self) -> None:
         if self._recharge_busy:
@@ -1006,8 +1415,37 @@ class App:
     def open_room_picker(self) -> None:
         RoomPicker(self.root, self.poller)
 
+    def apply_theme(self, pref: str) -> None:
+        palette, pref, resolved = resolve_palette(pref)
+        if resolved == ACTIVE_THEME and pref == self._theme_pref:
+            return
+        globals().update(palette)
+        globals()["ACTIVE_THEME"] = resolved
+        globals()["THEME_MODE"] = pref
+        self._theme_pref = pref
+        current = self._current_tab
+        geometry = self.root.geometry()
+        for child in list(self.root.winfo_children()):
+            child.destroy()
+        self._build()
+        try:
+            self.root.geometry(geometry)
+        except tk.TclError:
+            pass
+        self._select_tab(current)
+        apply_titlebar(self.root)
+        try:
+            self._render()
+        except Exception:
+            logging.exception("切换主题后刷新界面失败")
+        if self._card_info is not None:
+            self._on_recharge_loaded(self._card_info, self._history_records)
+
+    def _on_settings_saved(self, pending: dict) -> None:
+        self.apply_theme(pending.get("theme", "system"))
+
     def open_settings(self) -> None:
-        SettingsDialog(self.root, self.poller)
+        SettingsDialog(self.root, self.poller, on_saved=self._on_settings_saved)
 
     def open_setup(self) -> None:
         SetupDialog(self.root, self.poller)
@@ -1024,7 +1462,7 @@ SETUP_DISCLAIMER = """GXUST电费助手 · 使用条款与免责声明
 
 3. 软件只读取本人账号有权查看的房间电量信息，不绕过学校权限，不代管任何资金。
 
-4. 充值为实验功能，不一定成功；充值金额从校园卡余额扣除，请自行在校园卡中预留足够余额，充值结果以学校系统返回为准。
+4. 充值为实验功能，可能失败；充值金额从校园卡余额扣除，请自行在校园卡中预留足够余额，充值结果以学校系统返回为准。
 
 5. 电量、预计可用天数（按近 7 天估算，仅供参考）、充值记录等数据仅供参考。因学校接口调整、网络故障或数据延迟造成的任何影响，作者不承担责任。
 
@@ -1129,7 +1567,7 @@ class SetupDialog(tk.Toplevel):
         buttons = tk.Frame(self, bg=BG)
         buttons.pack(fill="x", padx=22, pady=12)
         self.save_btn = tk.Button(buttons, text="验证账号并保存", command=self._save,
-                                  bg=ACCENT, fg="#0b1220", relief="flat",
+                                  bg=ACCENT, fg=ON_ACCENT, relief="flat",
                                   font=_font(11, True), padx=18, pady=9)
         self.save_btn.pack(side="right")
         tk.Button(buttons, text="稍后配置", command=self.destroy, bg=CARD2, fg=TEXT,
@@ -1361,7 +1799,7 @@ class RoomPicker(tk.Toplevel):
         self.status.pack(fill="x", padx=20, pady=(10, 0))
         buttons = tk.Frame(self, bg=BG)
         buttons.pack(fill="x", padx=20, pady=14)
-        tk.Button(buttons, text="确定", command=self._confirm, bg=ACCENT, fg="#0b1220",
+        tk.Button(buttons, text="确定", command=self._confirm, bg=ACCENT, fg=ON_ACCENT,
                   relief="flat", font=_font(10, True), padx=16, pady=8).pack(side="right")
         tk.Button(buttons, text="取消", command=self._cancel, bg=CARD2, fg=TEXT,
                   relief="flat", font=_font(10), padx=16, pady=8).pack(side="right", padx=(0, 8))
@@ -1561,16 +1999,17 @@ class RoomPicker(tk.Toplevel):
 # 设置对话框
 # --------------------------------------------------------------------------
 class SettingsDialog(tk.Toplevel):
-    def __init__(self, master, poller):
+    def __init__(self, master, poller, on_saved=None):
         super().__init__(master)
         self.poller = poller
+        self.on_saved = on_saved
         self.cfg = store.load_config()
         self._queue: queue.Queue = queue.Queue()
         self._busy = False
         self._frozen_until = float(self.cfg.get("login_frozen_until") or 0.0)
         self.title("设置")
         self.configure(bg=BG)
-        self.geometry("470x950")
+        self.geometry("470x1020")
         self.resizable(False, False)
         self._build()
         self.after(150, self._drain)
@@ -1596,36 +2035,65 @@ class SettingsDialog(tk.Toplevel):
                  bg=BG, fg=WARN, font=_font(8), justify="left",
                  wraplength=430).pack(anchor="w")
 
-        row = tk.Frame(body, bg=BG)
-        row.pack(fill="x", pady=8)
-        tk.Label(row, text="刷新间隔(分钟)", bg=BG, fg=MUTED, font=_font(10)).pack(side="left")
-        self.interval = ttk.Spinbox(row, from_=1, to=120, width=6, font=_font(10))
-        self.interval.set(str(max(1, int(cfg.get("refresh_seconds", 1800) // 60))))
-        self.interval.pack(side="left", padx=(6, 16))
-        tk.Label(row, text="低电量阈值(度)", bg=BG, fg=MUTED, font=_font(10)).pack(side="left")
-        self.threshold = ttk.Spinbox(row, from_=1, to=1000, width=6, font=_font(10))
-        self.threshold.set(str(int(cfg.get("low_threshold", 20))))
-        self.threshold.pack(side="left", padx=(6, 0))
-
-        mode_row = tk.Frame(body, bg=BG)
-        mode_row.pack(fill="x", pady=(2, 0))
-        tk.Label(mode_row, text="查询节奏", bg=BG, fg=MUTED, font=_font(10)).pack(anchor="w")
+        self.mode_row = tk.Frame(body, bg=BG)
+        self.mode_row.pack(fill="x", pady=(2, 0))
+        tk.Label(self.mode_row, text="查询节奏", bg=BG, fg=MUTED,
+                 font=_font(10)).pack(anchor="w")
         self.refresh_mode = tk.StringVar(value=cfg.get("refresh_mode", "meter"))
-        tk.Radiobutton(mode_row, text="智能抄表：每小时 :02、:07 查询（推荐）",
+        tk.Radiobutton(self.mode_row, text="智能抄表：每小时 :00–:10 查询（推荐）",
                        variable=self.refresh_mode, value="meter", bg=BG, fg=TEXT,
                        selectcolor=CARD2, activebackground=BG, activeforeground=TEXT,
-                       font=_font(9)).pack(anchor="w")
-        tk.Radiobutton(mode_row, text="固定间隔：按上方分钟数查询",
+                       command=self._update_mode_ui, font=_font(9)).pack(anchor="w")
+        tk.Radiobutton(self.mode_row, text="固定间隔：按下方分钟数查询",
                        variable=self.refresh_mode, value="interval", bg=BG, fg=TEXT,
                        selectcolor=CARD2, activebackground=BG, activeforeground=TEXT,
-                       font=_font(9)).pack(anchor="w")
+                       command=self._update_mode_ui, font=_font(9)).pack(anchor="w")
+
+        self.interval_row = tk.Frame(body, bg=BG)
+        tk.Label(self.interval_row, text="刷新间隔(分钟)", bg=BG, fg=MUTED,
+                 font=_font(10)).pack(side="left")
+        self.interval = ttk.Spinbox(self.interval_row, from_=1, to=120, width=6,
+                                    font=_font(10))
+        self.interval.set(str(max(1, int(cfg.get("refresh_seconds", 1800) // 60))))
+        self.interval.pack(side="left", padx=(6, 0))
+
+        self.threshold_row = tk.Frame(body, bg=BG)
+        self.threshold_row.pack(fill="x", pady=(8, 0))
+        tk.Label(self.threshold_row, text="低电量阈值(度)", bg=BG, fg=MUTED,
+                 font=_font(10)).pack(side="left")
+        self.threshold = ttk.Spinbox(self.threshold_row, from_=1, to=1000, width=6,
+                                     font=_font(10))
+        self.threshold.set(str(int(cfg.get("low_threshold", 20))))
+        self.threshold.pack(side="left", padx=(6, 0))
+        self._update_mode_ui()
+
+        theme_row = tk.Frame(body, bg=BG)
+        theme_row.pack(fill="x", pady=(8, 0))
+        tk.Label(theme_row, text="界面主题", bg=BG, fg=MUTED,
+                 font=_font(10)).pack(side="left")
+        self.theme = ttk.Combobox(theme_row, state="readonly", width=12, font=_font(9))
+        self.theme.configure(values=["跟随系统", "浅色", "深色"])
+        theme_map = {"system": "跟随系统", "light": "浅色", "dark": "深色"}
+        self.theme.set(theme_map.get(cfg.get("theme", "system"), "跟随系统"))
+        self.theme.pack(side="left", padx=(6, 8))
+        tk.Label(theme_row, text="切换后立即生效", bg=BG, fg=HINT,
+                 font=_font(8)).pack(side="left")
+
+        self.check_updates = tk.BooleanVar(value=bool(cfg.get("check_updates", True)))
+        tk.Checkbutton(body, text="自动检查更新（从 Gitee 下载新版本）",
+                       variable=self.check_updates, bg=BG, fg=TEXT,
+                       selectcolor=CARD2, activebackground=BG,
+                       activeforeground=TEXT, font=_font(10)).pack(anchor="w", pady=(8, 0))
+        tk.Label(body, text="启动后检查 Gitee Release；发现新版本会下载安装包，点击通知即可打开。",
+                 bg=BG, fg=HINT, font=_font(8), justify="left",
+                 wraplength=400).pack(anchor="w", padx=(24, 0))
 
         self.autostart = tk.BooleanVar(value=autostart.is_enabled())
         tk.Checkbutton(body, text="开机自动启动", variable=self.autostart, bg=BG,
                        fg=TEXT, selectcolor=CARD2, activebackground=BG,
                        activeforeground=TEXT, font=_font(10)).pack(anchor="w")
         tk.Label(body, text="开机后在后台静默运行，并通过 Windows 通知显示当前电量和昨日用电量。",
-                 bg=BG, fg="#5d6f95", font=_font(8), justify="left",
+                 bg=BG, fg=HINT, font=_font(8), justify="left",
                  wraplength=400).pack(anchor="w", padx=(24, 0))
 
         close_row = tk.Frame(body, bg=BG)
@@ -1653,7 +2121,7 @@ class SettingsDialog(tk.Toplevel):
                   bg=CARD2, fg=TEXT, relief="flat", font=_font(8),
                   padx=8, pady=2).pack(side="left", padx=(6, 0))
         tk.Label(about, text="本软件完全免费开源；如需付费，说明软件被修改，请立即删除。",
-                 bg=BG, fg="#5d6f95", font=_font(8), wraplength=400,
+                 bg=BG, fg=HINT, font=_font(8), wraplength=400,
                  justify="left").pack(anchor="w", pady=(4, 0))
 
         support = tk.Frame(body, bg=BG)
@@ -1661,7 +2129,7 @@ class SettingsDialog(tk.Toplevel):
         tk.Label(support, text="支持作者", bg=BG, fg=MUTED,
                  font=_font(9, True)).pack(anchor="w")
         tk.Label(support,
-                 text="如果喜欢这个软件可以请作者吃根热狗，作者喜欢吃热狗喵。",
+                 text="如果这个软件对你有帮助，欢迎扫码支持作者。",
                  bg=BG, fg=TEXT, font=_font(9), justify="left",
                  wraplength=420).pack(anchor="w", pady=(2, 6))
         qr_row = tk.Frame(support, bg=BG)
@@ -1685,11 +2153,19 @@ class SettingsDialog(tk.Toplevel):
         buttons = tk.Frame(self, bg=BG)
         buttons.pack(fill="x", padx=20, pady=14)
         self.save_btn = tk.Button(buttons, text="验证并保存", command=self._save,
-                                  bg=ACCENT, fg="#0b1220", relief="flat",
+                                  bg=ACCENT, fg=ON_ACCENT, relief="flat",
                                   font=_font(10, True), padx=18, pady=8)
         self.save_btn.pack(side="right")
         tk.Button(buttons, text="取消", command=self.destroy, bg=CARD2, fg=TEXT,
                   relief="flat", font=_font(10), padx=18, pady=8).pack(side="right", padx=(0, 8))
+
+    def _update_mode_ui(self) -> None:
+        if getattr(self, "refresh_mode", None) is None:
+            return
+        if self.refresh_mode.get() == "interval":
+            self.interval_row.pack(fill="x", pady=(6, 0), after=self.mode_row)
+        else:
+            self.interval_row.pack_forget()
 
     def _entry(self, parent, show: str | None = None) -> tk.Entry:
         entry = tk.Entry(parent, bg=CARD2, fg=TEXT, insertbackground=TEXT,
@@ -1784,6 +2260,9 @@ class SettingsDialog(tk.Toplevel):
             "threshold": threshold,
             "close_action": mapping.get(self.close_action.get(), "ask"),
             "refresh_mode": self.refresh_mode.get(),
+            "theme": {"跟随系统": "system", "浅色": "light",
+                      "深色": "dark"}.get(self.theme.get(), "system"),
+            "check_updates": bool(self.check_updates.get()),
             "autostart": bool(self.autostart.get()),
         }
         self._busy = True
@@ -1830,12 +2309,15 @@ class SettingsDialog(tk.Toplevel):
         pending = self._pending
         cfg = store.load_config()
         old_account = cfg.get("account", "")
+        old_theme = cfg.get("theme", "system")
         cfg["account"] = pending["account"]
         cfg["password_enc"] = store.encrypt_password(pending["password"])
         cfg["refresh_seconds"] = pending["minutes"] * 60
         cfg["low_threshold"] = pending["threshold"]
         cfg["close_action"] = pending["close_action"]
         cfg["refresh_mode"] = pending["refresh_mode"]
+        cfg["theme"] = pending["theme"]
+        cfg["check_updates"] = pending["check_updates"]
         cfg["autostart"] = pending["autostart"]
         cfg["login_fail_count"] = 0
         cfg["login_frozen_until"] = 0.0
@@ -1846,9 +2328,17 @@ class SettingsDialog(tk.Toplevel):
         autostart.set_enabled(pending["autostart"])
         self.poller.apply_settings(cfg)
         self.destroy()
+        callback = getattr(self, "on_saved", None)
+        if callable(callback):
+            try:
+                callback(pending)
+            except Exception:
+                pass
         text = "已保存。"
         if room_cleared:
             text += "\n账号已更换，请回到主窗口重新选择宿舍。"
+        if pending["theme"] != old_theme:
+            text += "\n界面主题已切换。"
         messagebox.showinfo("设置", text, parent=self.master)
 
 def ctypes_get_dc():

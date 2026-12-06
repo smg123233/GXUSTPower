@@ -68,6 +68,8 @@ DEFAULT_CONFIG = {
     "close_action": "ask",
     "autostart": False,
     "autostart_asked": False,
+    "theme": "system",
+    "check_updates": True,
     "setup_done": False,
     "desktop_shortcut": True,
     "login_fail_count": 0,
@@ -156,6 +158,10 @@ def _merge_config(raw: dict) -> dict:
         cfg["refresh_seconds"] = int(min(REFRESH_MAX, max(REFRESH_MIN, raw["refresh_seconds"])))
     if raw.get("refresh_mode") in ("meter", "interval"):
         cfg["refresh_mode"] = raw["refresh_mode"]
+    if raw.get("theme") in ("system", "light", "dark"):
+        cfg["theme"] = raw["theme"]
+    if isinstance(raw.get("check_updates"), bool):
+        cfg["check_updates"] = raw["check_updates"]
     if isinstance(raw.get("low_threshold"), (int, float)):
         cfg["low_threshold"] = float(min(LOW_THRESHOLD_MAX, max(LOW_THRESHOLD_MIN, raw["low_threshold"])))
     if isinstance(raw.get("history_keep_days"), (int, float)):
