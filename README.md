@@ -14,7 +14,6 @@ Windows 桌面工具：查询广西科技大学「掌上电控」宿舍剩余电
 ## 下载与安装
 
 - 推荐 `GXUSTPower-1.1.0-Setup.exe`，也可使用 `GXUSTPower-1.1.0.msi`；
-- 便携版 `GXUSTPower-1.1.0-portable.exe`，单文件，会请求管理员权限，数据保存在 `%LOCALAPPDATA%\GXUSTPowerPortable`；
 - 安装时可选择安装位置，并勾选是否创建桌面快捷方式；卸载使用安装目录下的 `uninstall.exe` 或 Windows「应用和功能」；
 - 覆盖升级：直接运行新版本的 Setup.exe / MSI 即可，会自动替换旧版本并保留账号和历史数据，无需先卸载；
 - 安装包未签名，SmartScreen 提示时选择「更多信息 → 仍要运行」。
@@ -52,7 +51,7 @@ python app.py
 - 构建：`powershell -ExecutionPolicy Bypass -File build.ps1`
 - 测试：`python -m unittest discover -s tests`
 
-产物在 `dist\`：主程序、MSI、Setup.exe、单文件便携版。
+产物在 `dist\`：主程序、MSI、Setup.exe。
 
 ## 免责声明
 

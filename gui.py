@@ -847,10 +847,9 @@ class App:
             progress.stop()
             progress.configure(mode="determinate")
             progress["value"] = 100
-            status.configure(text="下载完成，点击「安装」启动安装程序。")
+            status.configure(text="下载完成，点击「安装」静默安装并重启程序。")
             install.configure(state="normal",
-                              command=lambda: (open_external(str(path)),
-                                               self._close_update_dialog(dialog)))
+                              command=lambda: self._install_update(path, dialog))
 
         def failed(message: str) -> None:
             if not dialog.winfo_exists() or self._update_cancelled:
@@ -905,6 +904,33 @@ class App:
         except Exception:
             pass
         self._update_dialog = None
+
+    def _install_update(self, path: Path, dialog) -> None:
+        if not getattr(sys, "frozen", False):
+            messagebox.showinfo(
+                "测试模式",
+                "当前是源码运行，未执行静默安装。\n正式程序会调用 Setup.exe /S 并自动重启。",
+                parent=dialog)
+            return
+        try:
+            # Setup.exe 带 requireAdministrator 清单，必须经 ShellExecute 触发 UAC；
+            # /S 让启动器用 msiexec /qn 静默安装，/LAUNCH 让安装完成后重启本程序。
+            params = f'/S /LAUNCH="{sys.executable}"'
+            result = ctypes.windll.shell32.ShellExecuteW(
+                None, "runas", str(path), params, None, 1)
+            if result <= 32:
+                raise OSError(f"ShellExecute 返回 {result}")
+        except Exception as exc:
+            messagebox.showerror("安装失败", f"无法启动安装程序：\n{exc}",
+                                 parent=dialog)
+            return
+        self._update_cancelled = True
+        try:
+            dialog.destroy()
+        except Exception:
+            pass
+        self._update_dialog = None
+        self.root.after(300, self._quit)
 
     def _watch_system_theme(self) -> None:
         try:

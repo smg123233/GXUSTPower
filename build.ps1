@@ -1,9 +1,8 @@
 ﻿#Requires -Version 5.1
 <#
-  一键构建：PyInstaller 打 exe（onedir），WiX 打 MSI，并生成便携版 zip。
+  一键构建：PyInstaller 打 exe（onedir），WiX 打 MSI 与 Setup.exe。
   产物：
     dist\GXUSTPower\GXUSTPower.exe            主程序（绿软目录）
-    dist\GXUSTPower-1.1.0-portable.zip       便携版压缩包
     dist\GXUSTPower-1.1.0.msi                安装包（装到 %LOCALAPPDATA%\Programs\GXUSTPower）
 #>
 $ErrorActionPreference = 'Stop'
@@ -90,7 +89,7 @@ if ($LASTEXITCODE -ne 0) { throw 'light 链接失败' }
 if (-not (Test-Path $msi)) { throw '没有生成 MSI' }
 Write-Host ("    msi: {0:N1} MB" -f ((Get-Item $msi).Length / 1MB)) -ForegroundColor Green
 
-Write-Host '==> [5/6] 生成 Setup.exe' -ForegroundColor Cyan
+Write-Host '==> [5/5] 生成 Setup.exe' -ForegroundColor Cyan
 $setupExe = Join-Path $PSScriptRoot "dist\GXUSTPower-$Version-Setup.exe"
 if (Test-Path $csc) {
     & $csc /nologo /target:winexe /win32icon:"$PSScriptRoot\assets\app.ico" `
@@ -101,25 +100,8 @@ if (Test-Path $csc) {
     Write-Host ("    setup: {0:N1} MB" -f ((Get-Item $setupExe).Length / 1MB)) -ForegroundColor Green
 }
 
-Write-Host '==> [6/6] 单文件便携版 exe' -ForegroundColor Cyan
-$portable = Join-Path $PSScriptRoot "dist\GXUSTPower-$Version-portable.exe"
-$portableZip = Join-Path $PSScriptRoot 'build\portable.zip'
-Remove-Item -Force $portableZip -ErrorAction SilentlyContinue
-$appDir = Join-Path $PSScriptRoot 'dist\GXUSTPower'
-Remove-Item -Recurse -Force (Join-Path $appDir 'data') -ErrorAction SilentlyContinue
-Remove-Item -Force (Join-Path $appDir 'config.json') -ErrorAction SilentlyContinue
-Compress-Archive -Path (Join-Path $appDir '*') -DestinationPath $portableZip -CompressionLevel Optimal
-& $csc /nologo /target:winexe /win32icon:"$PSScriptRoot\assets\app.ico" `
-    /win32manifest:"$PSScriptRoot\tools\setup.manifest" `
-    /r:System.Windows.Forms.dll /r:System.IO.Compression.dll /r:System.IO.Compression.FileSystem.dll `
-    "/resource:$portableZip,GXUSTPower.zip" `
-    "/out:$portable" (Join-Path $PSScriptRoot 'tools\portable_launcher.cs')
-if ($LASTEXITCODE -ne 0) { throw '单文件便携版编译失败' }
-Write-Host ("    portable: {0:N1} MB" -f ((Get-Item $portable).Length / 1MB)) -ForegroundColor Green
-
 Write-Host ''
 Write-Host '构建完成：' -ForegroundColor Green
 Write-Host "  主程序    $exe"
 Write-Host "  安装包    $msi"
 if ($setupExe) { Write-Host "  安装程序  $setupExe" }
-Write-Host "  便携版    $portable"
